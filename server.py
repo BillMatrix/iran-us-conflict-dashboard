@@ -1,7 +1,9 @@
 import asyncio
 import json
-import subprocess
 import time
+import urllib.request
+import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -16,91 +18,108 @@ cache = {
 }
 REFRESH_INTERVAL = 300  # 5 minutes
 
-# --- Helper to run pokee-skill ---
-def run_skill(command: str, params: dict, timeout: int = 60) -> dict:
-    try:
-        result = subprocess.run(
-            ["pokee-skill", command],
-            input=json.dumps(params),
-            capture_output=True, text=True, timeout=timeout
-        )
-        if result.returncode == 0:
-            return json.loads(result.stdout)
-        return {"error": result.stderr or "skill failed"}
-    except Exception as e:
-        return {"error": str(e)}
 
-
+# --- Google News RSS (no API key needed) ---
 def fetch_news():
-    """Fetch latest Iran-US conflict news from Google News."""
     queries = [
         "Iran US war conflict 2026",
-        "Iran oil prices financial markets impact",
+        "Iran oil prices financial markets",
     ]
     all_articles = []
     for q in queries:
-        result = run_skill("google_news.search_google_news", {
-            "query": q,
-            "language": "en",
-            "country_code": "us",
-            "time_period": "last_week",
-            "limit": 10
-        })
-        articles = (result.get("data", {}).get("google_news_search_results")
-                    or result.get("google_news_search_results", []))
-        if isinstance(articles, list):
-            all_articles.extend(articles)
+        try:
+            encoded = urllib.parse.quote(q)
+            url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                xml_data = resp.read().decode("utf-8")
+            root = ET.fromstring(xml_data)
+            for item in root.findall(".//item"):
+                title = item.findtext("title", "")
+                link = item.findtext("link", "")
+                pub_date = item.findtext("pubDate", "")
+                source = item.findtext("source", "")
+                # Clean up date
+                date_short = pub_date[:16] if pub_date else ""
+                all_articles.append({
+                    "title": title,
+                    "source": source,
+                    "date": date_short,
+                    "link": link,
+                    "snippet": "",
+                })
+        except Exception as e:
+            print(f"News fetch error for '{q}': {e}")
 
     # Deduplicate by title
     seen = set()
     unique = []
     for a in all_articles:
-        title = a.get("title", "")
-        if title and title not in seen:
-            seen.add(title)
-            unique.append({
-                "title": title,
-                "source": a.get("source", ""),
-                "date": a.get("date", ""),
-                "link": a.get("link", ""),
-                "snippet": a.get("snippet", ""),
-            })
+        t = a.get("title", "")
+        if t and t not in seen:
+            seen.add(t)
+            unique.append(a)
     return unique[:20]
 
 
+# --- Yahoo Finance via query1 API (no key needed) ---
+def fetch_yahoo_quote(symbol):
+    """Fetch a single quote from Yahoo Finance."""
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1mo&interval=1d"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        result = data["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        closes = result["indicators"]["quote"][0]["close"]
+        meta = result["meta"]
+        price_data = []
+        for ts, close in zip(timestamps, closes):
+            if close is not None:
+                from datetime import datetime, timezone
+                dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                price_data.append({
+                    "date": dt.strftime("%Y-%m-%d"),
+                    "close": round(close, 2)
+                })
+        return {
+            "price_data": price_data,
+            "current_price": meta.get("regularMarketPrice", 0),
+            "previous_close": meta.get("chartPreviousClose", 0),
+            "currency": meta.get("currency", "USD"),
+        }
+    except Exception as e:
+        print(f"Yahoo Finance error for {symbol}: {e}")
+        return {"price_data": [], "current_price": 0, "previous_close": 0, "currency": "USD"}
+
+
 def fetch_markets():
-    """Fetch financial market data from Google Finance."""
     tickers = {
-        "brent_oil":  {"query": "BZW00:COMEX", "window": "1M", "label": "Brent Crude Oil"},
-        "wti_oil":    {"query": "CLW00:COMEX", "window": "1M", "label": "WTI Crude Oil"},
-        "sp500":      {"query": ".INX:INDEXSP", "window": "1M", "label": "S&P 500"},
-        "gold":       {"query": "GCW00:COMEX", "window": "1M", "label": "Gold"},
-        "nat_gas":    {"query": "NGW00:COMEX", "window": "1M", "label": "Natural Gas"},
-        "dxy":        {"query": "DXY:INDEXNYSEGIS", "window": "1M", "label": "US Dollar Index"},
+        "brent_oil":  {"symbol": "BZ=F", "label": "Brent Crude Oil"},
+        "wti_oil":    {"symbol": "CL=F", "label": "WTI Crude Oil"},
+        "sp500":      {"symbol": "^GSPC", "label": "S&P 500"},
+        "gold":       {"symbol": "GC=F", "label": "Gold"},
+        "nat_gas":    {"symbol": "NG=F", "label": "Natural Gas"},
+        "dxy":        {"symbol": "DX-Y.NYB", "label": "US Dollar Index"},
     }
     market_data = {}
     for key, info in tickers.items():
-        result = run_skill("google_finance.google_finance_get_stock_price", {
-            "query": info["query"],
-            "window": info["window"]
-        })
-        price_data = (result.get("data", {}).get("price_data")
-                      or result.get("price_data", []))
+        quote = fetch_yahoo_quote(info["symbol"])
         market_data[key] = {
             "label": info["label"],
-            "query": info["query"],
-            "price_data": price_data if isinstance(price_data, list) else [],
+            "symbol": info["symbol"],
+            "price_data": quote["price_data"],
+            "current_price": quote["current_price"],
+            "previous_close": quote["previous_close"],
         }
     return market_data
 
 
 # --- Background refresh task ---
 async def background_refresh():
-    """Periodically refresh news and market data."""
     while True:
         now = time.time()
-
-        # Refresh news
         if now - cache["news"]["fetched_at"] >= REFRESH_INTERVAL:
             try:
                 loop = asyncio.get_event_loop()
@@ -111,7 +130,6 @@ async def background_refresh():
             except Exception as e:
                 print(f"News fetch error: {e}")
 
-        # Refresh markets
         if now - cache["markets"]["fetched_at"] >= REFRESH_INTERVAL:
             try:
                 loop = asyncio.get_event_loop()
@@ -122,7 +140,7 @@ async def background_refresh():
             except Exception as e:
                 print(f"Markets fetch error: {e}")
 
-        await asyncio.sleep(60)  # Check every minute
+        await asyncio.sleep(60)
 
 
 @app.on_event("startup")
